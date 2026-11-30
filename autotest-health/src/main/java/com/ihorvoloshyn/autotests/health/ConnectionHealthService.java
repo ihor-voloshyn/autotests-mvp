@@ -11,6 +11,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 
 public final class ConnectionHealthService {
+    private static final String INTERRUPTED_MESSAGE = "Health check execution was interrupted";
+
     private final List<ConnectionCheck> checks;
 
     public ConnectionHealthService(List<ConnectionCheck> checks) {
@@ -32,11 +34,9 @@ public final class ConnectionHealthService {
     public HealthRunResult run(HealthRunOptions options) {
         if (options == null) throw new IllegalArgumentException("options must not be null");
         long start = System.nanoTime();
-
         List<ConnectionCheckResult> results = options.parallel()
                 ? runParallel(options.failFast())
                 : runSequential(options.failFast());
-
         return new HealthRunResult(results, elapsed(start));
     }
 
@@ -52,12 +52,9 @@ public final class ConnectionHealthService {
 
     private List<ConnectionCheckResult> runParallel(boolean failFast) {
         if (checks.isEmpty()) return List.of();
-
         ExecutorService executor = Executors.newFixedThreadPool(checks.size());
         try {
-            return failFast
-                    ? runParallelFailFast(executor)
-                    : runParallelAll(executor);
+            return failFast ? runParallelFailFast(executor) : runParallelAll(executor);
         } finally {
             executor.shutdownNow();
         }
@@ -67,10 +64,15 @@ public final class ConnectionHealthService {
         List<Future<ConnectionCheckResult>> futures = checks.stream()
                 .map(check -> executor.submit(() -> safeCheck(check)))
                 .toList();
-
         ArrayList<ConnectionCheckResult> results = new ArrayList<>(futures.size());
-        for (Future<ConnectionCheckResult> future : futures) {
-            results.add(await(future));
+        try {
+            for (Future<ConnectionCheckResult> future : futures) {
+                results.add(await(future));
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            futures.forEach(future -> future.cancel(true));
+            results.add(interruptedResult());
         }
         return List.copyOf(results);
     }
@@ -79,7 +81,6 @@ public final class ConnectionHealthService {
         CompletionService<ConnectionCheckResult> completionService =
                 new ExecutorCompletionService<>(executor);
         List<Future<ConnectionCheckResult>> futures = new ArrayList<>(checks.size());
-
         for (ConnectionCheck check : checks) {
             futures.add(completionService.submit(() -> safeCheck(check)));
         }
@@ -94,29 +95,25 @@ public final class ConnectionHealthService {
                     break;
                 }
             }
-            return List.copyOf(results);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             futures.forEach(future -> future.cancel(true));
-            return List.copyOf(results);
+            results.add(interruptedResult());
         }
+        return List.copyOf(results);
     }
 
-    private static ConnectionCheckResult await(Future<ConnectionCheckResult> future) {
+    private static ConnectionCheckResult await(Future<ConnectionCheckResult> future)
+            throws InterruptedException {
         try {
             return future.get();
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return ConnectionCheckResult.failure(
-                    "HealthCheck", "Interrupted while waiting for check", 0);
         } catch (CancellationException e) {
-            return ConnectionCheckResult.failure(
-                    "HealthCheck", "Check was cancelled", 0);
+            return ConnectionCheckResult.failure("HealthCheck", "Check was cancelled", 0);
         } catch (ExecutionException e) {
             Throwable cause = e.getCause() == null ? e : e.getCause();
             return ConnectionCheckResult.failure(
                     "HealthCheck",
-                    cause.getClass().getSimpleName() + ": " + cause.getMessage(),
+                    "Check execution failed (" + cause.getClass().getSimpleName() + ")",
                     0);
         }
     }
@@ -133,9 +130,13 @@ public final class ConnectionHealthService {
         } catch (Exception e) {
             return ConnectionCheckResult.failure(
                     check.getClass().getSimpleName(),
-                    e.getClass().getSimpleName() + ": " + e.getMessage(),
+                    "Check execution failed (" + e.getClass().getSimpleName() + ")",
                     elapsed(start));
         }
+    }
+
+    private static ConnectionCheckResult interruptedResult() {
+        return ConnectionCheckResult.failure("HealthCheck", INTERRUPTED_MESSAGE, 0);
     }
 
     private static long elapsed(long start) {
