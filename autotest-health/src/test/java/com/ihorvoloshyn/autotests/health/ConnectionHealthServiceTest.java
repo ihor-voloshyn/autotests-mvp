@@ -6,6 +6,7 @@ import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -149,6 +150,40 @@ class ConnectionHealthServiceTest {
         assertFalse(runner.isAlive(), "Fail-fast run should return after failure");
         assertTrue(slowInterrupted.await(1, TimeUnit.SECONDS),
                 "Running check should receive cancellation interrupt");
+    }
+
+    @Test
+    void interruptedParallelRunReturnsFailureResult() throws Exception {
+        CountDownLatch checkStarted = new CountDownLatch(1);
+        AtomicReference<HealthRunResult> runResult = new AtomicReference<>();
+
+        ConnectionCheck blocking = () -> {
+            checkStarted.countDown();
+            try {
+                Thread.sleep(10_000);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("sensitive-token-456", e);
+            }
+            return ConnectionCheckResult.success("blocking", "OK", 1);
+        };
+
+        Thread runner = new Thread(() -> runResult.set(
+                new ConnectionHealthService(List.of(blocking))
+                        .run(HealthRunOptions.parallelExecution())));
+        runner.start();
+
+        assertTrue(checkStarted.await(1, TimeUnit.SECONDS));
+        runner.interrupt();
+        runner.join(1_000);
+
+        assertFalse(runner.isAlive(), "Interrupted run should terminate");
+        assertNotNull(runResult.get());
+        assertFalse(runResult.get().success());
+        assertTrue(runResult.get().results().stream()
+                .anyMatch(result -> result.message().contains("interrupted")));
+        assertFalse(runResult.get().results().stream()
+                .anyMatch(result -> result.message().contains("sensitive-token-456")));
     }
 
     @Test
