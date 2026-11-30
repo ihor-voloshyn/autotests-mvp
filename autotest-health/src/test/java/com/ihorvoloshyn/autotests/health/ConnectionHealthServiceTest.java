@@ -27,14 +27,15 @@ class ConnectionHealthServiceTest {
     @Test
     void convertsThrownExceptionToFailureResult() {
         ConnectionCheck failing = () -> {
-            throw new IllegalStateException("boom");
+            throw new IllegalStateException("sensitive-token-123");
         };
 
         ConnectionCheckResult result =
                 new ConnectionHealthService(List.of(failing)).checkAll().getFirst();
 
         assertFalse(result.success());
-        assertTrue(result.message().contains("boom"));
+        assertTrue(result.message().contains("IllegalStateException"));
+        assertFalse(result.message().contains("sensitive-token-123"));
     }
 
     @Test
